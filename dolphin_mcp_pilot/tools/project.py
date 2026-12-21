@@ -19,7 +19,7 @@ from mcp.server.mcpserver import MCPServer
 
 from ..client import ds_get, ds_post, ds_delete, ds_api_request
 from ..utils import require_ok, resolve_project_code
-from ..auth import login
+from ..auth import get_current_token, login
 from ..config import get_ds_url
 
 
@@ -29,8 +29,12 @@ def register_project_tools(mcp: MCPServer):
     @mcp.tool()
     def ds_test_connection() -> dict:
         """Test DolphinScheduler login and connectivity."""
+        if get_current_token():
+            result = ds_get("/projects?pageNo=1&pageSize=1")
+            require_ok(result, "test connection")
+            return {"status": "ok", "auth_mode": "token", "ds_url": get_ds_url()}
         login()
-        return {"status": "ok", "ds_url": get_ds_url()}
+        return {"status": "ok", "auth_mode": "session", "ds_url": get_ds_url()}
 
     @mcp.tool()
     def ds_list_projects() -> list:
@@ -100,14 +104,13 @@ def register_project_tools(mcp: MCPServer):
         pcode = target.get("code")
         desc = description if description else target.get("description", "")
 
-        # PUT to rename (DolphinScheduler requires the userName field)
+        # PUT to rename
         update_result = ds_api_request(
             "PUT",
             f"/projects/{pcode}",
             data={
                 "projectName": new_name,
                 "description": desc,
-                "userName": target.get("userName", ""),
             },
         )
         require_ok(update_result, "rename project")

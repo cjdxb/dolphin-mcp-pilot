@@ -21,22 +21,28 @@ import time
 from mcp.server.mcpserver import MCPServer
 
 from ..client import ds_get, ds_post, ds_put, ds_delete
+from ..config import get_tenant_code
 from ..utils import require_ok, resolve_project_code
 
 
-def ds_put_lite(pcode: int, schedule_id: int, schedule_json: str) -> dict:
-    """PUT /projects/{pcode}/schedules/{id} — used for cron-only updates."""
-    return ds_put(
-        f"/projects/{pcode}/schedules/{schedule_id}",
-        data={
-            "schedule": schedule_json,
-            "warningType": "NONE",
-            "warningGroupId": 0,
-            "failureStrategy": "END",
-            "workerGroup": "default",
-            "processInstancePriority": "MEDIUM",
-        },
-    )
+def ds_put_lite(pcode: int, sched: dict, schedule_json: str) -> dict:
+    """PUT /projects/{pcode}/schedules/{id} — used for cron-only updates.
+
+    DS resets every omitted field to its default, so send the current values back.
+    """
+    data = {"schedule": schedule_json}
+    for key in (
+        "warningType",
+        "warningGroupId",
+        "failureStrategy",
+        "workerGroup",
+        "tenantCode",
+        "environmentCode",
+        "workflowInstancePriority",
+    ):
+        if sched.get(key) is not None:
+            data[key] = sched[key]
+    return ds_put(f"/projects/{pcode}/schedules/{sched['id']}", data=data)
 
 
 def register_schedule_tools(mcp: MCPServer):
@@ -67,7 +73,7 @@ def register_schedule_tools(mcp: MCPServer):
         pcode = resolve_project_code(project_name)
         path = f"/projects/{pcode}/schedules?pageNo={page_no}&pageSize={page_size}"
         if workflow_code:
-            path += f"&processDefinitionCode={workflow_code}"
+            path += f"&workflowDefinitionCode={workflow_code}"
         result = ds_get(path)
         require_ok(result, "list schedules")
         data = result.get("data", {})
@@ -81,13 +87,13 @@ def register_schedule_tools(mcp: MCPServer):
         # Fallback filter in case DS ignores the query param
         if workflow_code:
             items = [
-                s for s in items if s.get("processDefinitionCode") == workflow_code
+                s for s in items if s.get("workflowDefinitionCode") == workflow_code
             ]
 
         normalized = [
             {
                 "id": s.get("id"),
-                "processDefinitionCode": s.get("processDefinitionCode"),
+                "workflowDefinitionCode": s.get("workflowDefinitionCode"),
                 "crontab": s.get("crontab"),
                 "releaseState": s.get("releaseState", "OFFLINE"),
                 "startTime": s.get("startTime"),
@@ -153,7 +159,7 @@ def register_schedule_tools(mcp: MCPServer):
 
         pcode = resolve_project_code(project_name)
         ds_post(
-            f"/projects/{pcode}/process-definition/{workflow_code}/release",
+            f"/projects/{pcode}/workflow-definition/{workflow_code}/release",
             data={"releaseState": "ONLINE"},
         )
         schedule_json = json.dumps(
@@ -167,12 +173,13 @@ def register_schedule_tools(mcp: MCPServer):
         result = ds_post(
             f"/projects/{pcode}/schedules",
             data={
-                "processDefinitionCode": workflow_code,
+                "workflowDefinitionCode": workflow_code,
                 "schedule": schedule_json,
                 "failureStrategy": "END",
                 "warningType": "NONE",
-                "processInstancePriority": "MEDIUM",
+                "workflowInstancePriority": "MEDIUM",
                 "workerGroup": "default",
+                "tenantCode": get_tenant_code(),
             },
         )
         require_ok(result, "create schedule")
@@ -276,7 +283,7 @@ def register_schedule_tools(mcp: MCPServer):
         # 1. Read current config
         current = ds_get(
             f"/projects/{pcode}/schedules?pageNo=1&pageSize=10"
-            f"&processDefinitionCode=0"
+            f"&workflowDefinitionCode=0"
         )
         sched = None
         data = current.get("data", {})
@@ -304,9 +311,13 @@ def register_schedule_tools(mcp: MCPServer):
                     sched = s
                     break
 
-        old_state = (sched or {}).get("releaseState", "OFFLINE")
-        old_start = (sched or {}).get("startTime") or ""
-        old_end = (sched or {}).get("endTime") or ""
+        # Without the current settings the update would reset them to DS defaults
+        if not sched:
+            raise ValueError(f"Schedule {schedule_id} not found in '{project_name}'")
+
+        old_state = sched.get("releaseState", "OFFLINE")
+        old_start = sched.get("startTime") or ""
+        old_end = sched.get("endTime") or ""
 
         # 2. Take offline if currently active (DS requires OFFLINE to modify)
         if old_state == "ONLINE":
@@ -318,17 +329,18 @@ def register_schedule_tools(mcp: MCPServer):
         # 3. Build new schedule JSON
         final_start = start_time or old_start or time.strftime("%Y-%m-%d 00:00:00")
         final_end = end_time or old_end or "2030-12-31 23:59:59"
-        schedule_json = json.dumps(
-            {
-                "startTime": final_start,
-                "endTime": final_end,
-                "crontab": cron,
-                "timezoneId": "Asia/Shanghai",
-            }
-        )
+        schedule_param = {
+            "startTime": final_start,
+            "endTime": final_end,
+            "crontab": cron,
+            "timezoneId": sched.get("timezoneId") or "Asia/Shanghai",
+        }
+        if sched.get("missedFirePolicy"):
+            schedule_param["missedFirePolicy"] = sched["missedFirePolicy"]
+        schedule_json = json.dumps(schedule_param)
 
         # 4. PUT update
-        result = ds_put_lite(pcode, schedule_id, schedule_json)
+        result = ds_put_lite(pcode, sched, schedule_json)
         require_ok(result, "update schedule")
 
         # 5. Re-activate with retry (v2.0.10)

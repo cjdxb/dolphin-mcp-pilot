@@ -79,7 +79,9 @@ class TestUtils(unittest.TestCase):
             ],
         }
         self.assertEqual(utils.resolve_project_code("target_project"), 987654321)
-        mock_ds_get.assert_called_once_with("/projects/list", timeout=None)
+        mock_ds_get.assert_called_once_with(
+            "/projects/created-and-authed", timeout=None
+        )
 
     @patch("dolphin_mcp_pilot.utils.ds_get")
     def test_resolve_project_code_raises_when_absent(self, mock_ds_get):
@@ -111,14 +113,14 @@ class TestAuth(unittest.TestCase):
         self.assertEqual(result, ("env_user", "env_pass"))
 
     def test_clear_cache_removes_single_user(self):
-        auth._session_cache["alice"] = ("sid-a", 1_000_000_000)
-        auth._session_cache["bob"] = ("sid-b", 1_000_000_000)
+        auth._session_cache["alice"] = ("sid-a", 1_000_000_000, b"")
+        auth._session_cache["bob"] = ("sid-b", 1_000_000_000, b"")
         auth.clear_cache("alice")
         self.assertNotIn("alice", auth._session_cache)
         self.assertIn("bob", auth._session_cache)
 
     def test_clear_cache_removes_all_users(self):
-        auth._session_cache["alice"] = ("sid-a", 1_000_000_000)
+        auth._session_cache["alice"] = ("sid-a", 1_000_000_000, b"")
         auth.clear_cache()
         self.assertEqual(auth._session_cache, {})
 

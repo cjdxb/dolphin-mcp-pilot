@@ -99,7 +99,7 @@ def _build_task_definition(task_code: int, task: dict) -> dict:
     """Build native DS taskDefinition from simplified task config.
 
     Supported task fields:
-        name, type (SQL/SHELL/PYTHON/DEPENDENT/SUB_PROCESS/SWITCH/HTTP etc.)
+        name, type (SQL/SHELL/PYTHON/DEPENDENT/SUB_WORKFLOW/SWITCH/HTTP etc.)
         # Common
         fail_retry_times (default 0), fail_retry_interval (default 1 min), timeout, description, worker_group
         # SQL
@@ -108,19 +108,19 @@ def _build_task_definition(task_code: int, task: dict) -> dict:
         script, resource_list, local_params
         # DEPENDENT
         depend_items ([{project_code, definition_code, dep_task_code, cycle, date_value}])
-        # SUB_PROCESS
+        # SUB_WORKFLOW (SUB_PROCESS is accepted as an alias)
         sub_process_code
         # HTTP
         http_url, http_method, http_params, condition_result
 
-    resource_list supports three formats:
-        - [67, 58]                              # resource_id list (recommended)
-        - ["/public/check_partition.py"]        # full path (starts with /)
-        - [{"id": 67}]                          # dict format
-        DS only reads the id; name field will be auto-filled with empty string.
-        Use ds_list_resources() to view all resources with their ids and paths.
+    resource_list supports two formats (DS 3.3+ has no numeric resource ids):
+        - ["public/check_partition.py"]         # path relative to the resource root,
+                                                # or the fullName from ds_list_resources
+        - [{"resourceName": "<fullName>"}]      # native DS format
     """
     ttype = task.get("type", "SQL").upper()
+    if ttype == "SUB_PROCESS":  # DS 3.3 起改名
+        ttype = "SUB_WORKFLOW"
     # timeout_flag compatible with bool/string
     _tflag = task.get("timeout_flag", task.get("timeoutFlag", "CLOSE"))
     if isinstance(_tflag, bool):
@@ -185,6 +185,11 @@ def _build_task_definition(task_code: int, task: dict) -> dict:
                         "relation": "AND",
                         "dependItemList": [
                             {
+                                "dependentType": (
+                                    "DEPENDENT_ON_TASK"
+                                    if d.get("dep_task_code", 0)
+                                    else "DEPENDENT_ON_WORKFLOW"
+                                ),
                                 "projectCode": d["project_code"],
                                 "definitionCode": d["definition_code"],
                                 "depTaskCode": d.get("dep_task_code", 0),
@@ -199,9 +204,9 @@ def _build_task_definition(task_code: int, task: dict) -> dict:
             "localParams": [],
             "resourceList": [],
         }
-    elif ttype == "SUB_PROCESS":
+    elif ttype == "SUB_WORKFLOW":
         base["taskParams"] = {
-            "processDefinitionCode": task["sub_process_code"],
+            "workflowDefinitionCode": task["sub_process_code"],
             "localParams": [],
         }
     elif ttype == "HTTP":
@@ -257,10 +262,10 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         pcode = resolve_project_code(project_name)
 
         # Read current workflow definition
-        current = ds_get(f"/projects/{pcode}/process-definition/{workflow_code}")
+        current = ds_get(f"/projects/{pcode}/workflow-definition/{workflow_code}")
         require_ok(current, "get current workflow definition")
         current_data = current.get("data", {})
-        current_pd = current_data.get("processDefinition", {})
+        current_pd = current_data.get("workflowDefinition", {})
         current_version = current_pd.get("version", 1)
         current_state = current_pd.get("releaseState", "OFFLINE")
 
@@ -268,7 +273,7 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         was_online = current_state == "ONLINE"
         if was_online and auto_offline:
             ds_post(
-                f"/projects/{pcode}/process-definition/{workflow_code}/release",
+                f"/projects/{pcode}/workflow-definition/{workflow_code}/release",
                 data={"releaseState": "OFFLINE"},
             )
 
@@ -280,25 +285,22 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         if isinstance(locations, str):
             locations = json.loads(locations)
 
-        # Use original name/description/tenantCode if not provided
+        # Use original name/description if not provided
         final_name = name if name else current_pd.get("name", "")
         final_desc = description if description else current_pd.get("description", "")
-        tenant_code = current_pd.get("tenantCode") or get_tenant_code()
 
         payload = {
             "name": final_name,
             "description": final_desc,
-            "globalParams": current_pd.get("globalParamStr", "[]") or "[]",
+            "globalParams": current_pd.get("globalParams", "[]") or "[]",
             "locations": json.dumps(locations),
             "taskDefinitionJson": json.dumps(task_definitions),
             "taskRelationJson": json.dumps(task_relations),
-            "tenantCode": tenant_code,
             "executionType": current_pd.get("executionType", "PARALLEL") or "PARALLEL",
             "timeout": current_pd.get("timeout", 0) or 0,
-            "processDefinitionVersion": current_version,
         }
         result = ds_put(
-            f"/projects/{pcode}/process-definition/{workflow_code}",
+            f"/projects/{pcode}/workflow-definition/{workflow_code}",
             data=payload,
         )
         require_ok(result, "update workflow definition")
@@ -306,7 +308,7 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         # Auto-online if was online and auto_online=True
         if was_online and auto_online:
             ds_post(
-                f"/projects/{pcode}/process-definition/{workflow_code}/release",
+                f"/projects/{pcode}/workflow-definition/{workflow_code}/release",
                 data={"releaseState": "ONLINE"},
             )
 
@@ -347,7 +349,7 @@ def register_workflow_advanced_tools(mcp: MCPServer):
             }
         """
         pcode = resolve_project_code(project_name)
-        result = ds_get(f"/projects/{pcode}/process-definition/{workflow_code}")
+        result = ds_get(f"/projects/{pcode}/workflow-definition/{workflow_code}")
         require_ok(result, "get workflow definition")
         task_defs = result.get("data", {}).get("taskDefinitionList", []) or []
 
@@ -396,7 +398,7 @@ def register_workflow_advanced_tools(mcp: MCPServer):
 
         Args:
             project_name: Project name
-            workflow_code: Workflow (process-definition) code from ds_list_workflows
+            workflow_code: Workflow (workflow-definition) code from ds_list_workflows
             page_size: Maximum number of versions to return (first page, default 20)
 
         Returns:
@@ -405,7 +407,7 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         """
         pcode = resolve_project_code(project_name)
         result = ds_get(
-            f"/projects/{pcode}/process-definition/{workflow_code}/versions"
+            f"/projects/{pcode}/workflow-definition/{workflow_code}/versions"
             f"?pageNo=1&pageSize={page_size}"
         )
         require_ok(result, "get version list")
@@ -426,7 +428,12 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         workflow_code: int,
         version: int,
     ) -> dict:
-        """Roll back a workflow to a specific historical version.
+        """Roll back a workflow to a specific historical version (leaves it OFFLINE).
+
+        Known DS 3.4.3 bug: DS checks datasource permissions against the tasks of
+        every project, so non-admin users can get "resource not exist or no
+        permission" for any workflow. Restore the content with
+        ds_update_task_param or ds_modify_workflow_dag instead.
 
         Args:
             project_name: Project name
@@ -434,8 +441,8 @@ def register_workflow_advanced_tools(mcp: MCPServer):
             version: Target version number (from ds_list_workflow_versions)
         """
         pcode = resolve_project_code(project_name)
-        result = ds_post(
-            f"/projects/{pcode}/process-definition/{workflow_code}/versions/{version}"
+        result = ds_get(
+            f"/projects/{pcode}/workflow-definition/{workflow_code}/versions/{version}"
         )
         require_ok(result, "roll back version")
         return {
@@ -474,13 +481,13 @@ def register_workflow_advanced_tools(mcp: MCPServer):
 
         # 1. Read source workflow
         source_result = ds_get(
-            f"/projects/{pcode}/process-definition/{source_workflow_code}"
+            f"/projects/{pcode}/workflow-definition/{source_workflow_code}"
         )
         require_ok(source_result, "read source workflow")
         source_data = source_result.get("data", {})
-        source_pd = source_data.get("processDefinition", {})
+        source_pd = source_data.get("workflowDefinition", {})
         source_tasks = source_data.get("taskDefinitionList", [])
-        source_relations = source_data.get("processTaskRelationList", [])
+        source_relations = source_data.get("workflowTaskRelationList", [])
 
         if not source_tasks:
             raise RuntimeError("Source workflow has no tasks")
@@ -555,12 +562,11 @@ def register_workflow_advanced_tools(mcp: MCPServer):
             "locations": json.dumps(new_locations),
             "taskDefinitionJson": json.dumps(new_tasks),
             "taskRelationJson": json.dumps(new_relations),
-            "tenantCode": source_pd.get("tenantCode") or get_tenant_code(),
             "executionType": source_pd.get("executionType", "PARALLEL"),
             "timeout": source_pd.get("timeout", 0),
         }
 
-        result = ds_post(f"/projects/{pcode}/process-definition", data=payload)
+        result = ds_post(f"/projects/{pcode}/workflow-definition", data=payload)
         require_ok(result, "create workflow")
         wf_data = result.get("data", {})
         new_wf_code = wf_data.get("code")
@@ -568,7 +574,7 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         # 6. Release if needed
         if new_wf_code and auto_online:
             ds_post(
-                f"/projects/{pcode}/process-definition/{new_wf_code}/release",
+                f"/projects/{pcode}/workflow-definition/{new_wf_code}/release",
                 data={"releaseState": "ONLINE"},
             )
 
@@ -593,7 +599,7 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         locations: list = None,
     ) -> dict:
         """Create a generic DAG workflow supporting any task type
-        (SQL/SHELL/PYTHON/DEPENDENT/SUB_PROCESS/HTTP etc.).
+        (SQL/SHELL/PYTHON/DEPENDENT/SUB_WORKFLOW/HTTP etc.).
 
         Args:
             project_name: Project name
@@ -611,7 +617,7 @@ def register_workflow_advanced_tools(mcp: MCPServer):
                 # SHELL task (script required, resource_list optional)
                 {"name": "check", "type": "SHELL",
                  "script": "#!/bin/bash\npython3 /public/check_partition.py table_name $[yyyyMMdd-1]",
-                 "resource_list": [67],           # optional: referenced resource id or path
+                 "resource_list": ["public/check_partition.py"],  # optional: resource paths
                  "fail_retry_times": 3},          # optional: retry count on failure
 
                 # SQL task (datasource_id + sql required)
@@ -625,8 +631,8 @@ def register_workflow_advanced_tools(mcp: MCPServer):
                  "depend_items": [{"project_code": 123, "definition_code": 456,
                                    "cycle": "day", "date_value": "today"}]},
 
-                # SUB_PROCESS task (invoke a sub-workflow)
-                {"name": "sub", "type": "SUB_PROCESS",
+                # SUB_WORKFLOW task (invoke a sub-workflow)
+                {"name": "sub", "type": "SUB_WORKFLOW",
                  "sub_process_code": 21505676237440},
 
                 # HTTP task
@@ -642,10 +648,8 @@ def register_workflow_advanced_tools(mcp: MCPServer):
             ]
 
         resource_list format:
-            - Recommended: resource_id (int): [67, 58]
-            - Or full path (str): ["/public/check_partition.py"]
-            - Paths must start with /
-            - Use ds_list_resources() to view all resources with their ids and paths
+            - Path relative to the resource root: ["public/check_partition.py"]
+            - Or the fullName returned by ds_list_resources()
         """
         pcode = resolve_project_code(project_name)
         if not tasks:
@@ -743,24 +747,23 @@ def register_workflow_advanced_tools(mcp: MCPServer):
             "locations": json.dumps(locations),
             "taskDefinitionJson": json.dumps(task_defs),
             "taskRelationJson": json.dumps(rels),
-            "tenantCode": get_tenant_code(),
             "executionType": "PARALLEL",
             "timeout": 0,
         }
 
-        result = ds_post(f"/projects/{pcode}/process-definition", data=payload)
+        result = ds_post(f"/projects/{pcode}/workflow-definition", data=payload)
         require_ok(result, "create DAG workflow")
         wf_code = result.get("data", {}).get("code")
 
         schedule_info: str | dict = "not created"
         if wf_code:
             ds_post(
-                f"/projects/{pcode}/process-definition/{wf_code}/release",
+                f"/projects/{pcode}/workflow-definition/{wf_code}/release",
                 data={"releaseState": "ONLINE"},
             )
             if schedule:
                 sched_payload = {
-                    "processDefinitionCode": wf_code,
+                    "workflowDefinitionCode": wf_code,
                     "schedule": json.dumps(
                         {
                             "startTime": time.strftime("%Y-%m-%d 00:00:00"),
@@ -771,8 +774,9 @@ def register_workflow_advanced_tools(mcp: MCPServer):
                     ),
                     "failureStrategy": "END",
                     "warningType": "NONE",
-                    "processInstancePriority": "MEDIUM",
+                    "workflowInstancePriority": "MEDIUM",
                     "workerGroup": "default",
+                    "tenantCode": get_tenant_code(),
                 }
                 sched_result = ds_post(
                     f"/projects/{pcode}/schedules", data=sched_payload
@@ -975,18 +979,18 @@ def register_workflow_advanced_tools(mcp: MCPServer):
 
         # 1. 读取当前工作流定义
         deadline.stage = "read_workflow"
-        current = ds_get(f"/projects/{pcode}/process-definition/{workflow_code}")
+        current = ds_get(f"/projects/{pcode}/workflow-definition/{workflow_code}")
         require_ok(current, "获取当前工作流定义")
 
         data = current.get("data", {}) or {}
-        pd = data.get("processDefinition", {}) or {}
+        pd = data.get("workflowDefinition", {}) or {}
         if expected_version and pd.get("version") != expected_version:
             raise ValueError(
                 f"工作流版本已变化：期望 {expected_version}，实际 {pd.get('version')}。"
                 "请重新读取并生成 diff，禁止覆盖他人修改"
             )
         tasks = list(data.get("taskDefinitionList", []) or [])
-        relations = list(data.get("processTaskRelationList", []) or [])
+        relations = list(data.get("workflowTaskRelationList", []) or [])
 
         if not tasks:
             raise RuntimeError("工作流没有任务定义，无法修改")
@@ -1021,13 +1025,13 @@ def register_workflow_advanced_tools(mcp: MCPServer):
             while True:
                 response = ds_get(
                     f"/projects/{pcode}/schedules?pageNo={page}&pageSize=100"
-                    f"&processDefinitionCode={workflow_code}"
+                    f"&workflowDefinitionCode={workflow_code}"
                 )
                 require_ok(response, "读取关联调度状态")
                 data = response["data"]
                 rows = data["totalList"]
                 for row in rows:
-                    if row.get("processDefinitionCode") == workflow_code:
+                    if row.get("workflowDefinitionCode") == workflow_code:
                         states[row["id"]] = row["releaseState"]
                 if len(rows) < 100 or page * 100 >= int(
                     data.get("total", page * 100 + 1)
@@ -1046,7 +1050,7 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         deadline.stage = "offline"
         if was_online and auto_offline:
             ds_post(
-                f"/projects/{pcode}/process-definition/{workflow_code}/release",
+                f"/projects/{pcode}/workflow-definition/{workflow_code}/release",
                 data={"releaseState": "OFFLINE"},
             )
 
@@ -1467,18 +1471,16 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         payload = {
             "name": pd.get("name"),
             "description": pd.get("description", ""),
-            "globalParams": pd.get("globalParamStr", "[]") or "[]",
+            "globalParams": pd.get("globalParams", "[]") or "[]",
             "locations": json.dumps(locations),
             "taskDefinitionJson": json.dumps(tasks),
             "taskRelationJson": json.dumps(relations),
-            "tenantCode": pd.get("tenantCode") or get_tenant_code(),
             "executionType": pd.get("executionType", "PARALLEL") or "PARALLEL",
             "timeout": pd.get("timeout", 0) or 0,
-            "processDefinitionVersion": current_version,
         }
         deadline.stage = "write"
         update_result = ds_put(
-            f"/projects/{pcode}/process-definition/{workflow_code}",
+            f"/projects/{pcode}/workflow-definition/{workflow_code}",
             data=payload,
         )
         require_ok(update_result, "更新工作流定义")
@@ -1487,11 +1489,11 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         # 写入后立即回读，不能仅凭 PUT code=0 就声称已持久化
         deadline.stage = "verify"
         verified_result = ds_get(
-            f"/projects/{pcode}/process-definition/{workflow_code}"
+            f"/projects/{pcode}/workflow-definition/{workflow_code}"
         )
         require_ok(verified_result, "回读工作流定义")
         verified_pd = (verified_result.get("data", {}) or {}).get(
-            "processDefinition", {}
+            "workflowDefinition", {}
         ) or {}
         persisted_version = verified_pd.get("version")
 
@@ -1501,7 +1503,7 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         schedule_action = ""
         if was_online and auto_online:
             rel_result = ds_post(
-                f"/projects/{pcode}/process-definition/{workflow_code}/release",
+                f"/projects/{pcode}/workflow-definition/{workflow_code}/release",
                 data={"releaseState": "ONLINE"},
             )
             if rel_result.get("code") == 0:
@@ -1635,11 +1637,11 @@ def register_workflow_advanced_tools(mcp: MCPServer):
         preview_deadline.stage = "read_task"
         current = preview_deadline.request(
             client_get,
-            f"/projects/{pcode}/process-definition/{workflow_code}",
+            f"/projects/{pcode}/workflow-definition/{workflow_code}",
         )
         require_ok(current, "读取待修改工作流")
         data = current.get("data", {}) or {}
-        current_version = (data.get("processDefinition", {}) or {}).get("version")
+        current_version = (data.get("workflowDefinition", {}) or {}).get("version")
         if expected_version and current_version != expected_version:
             raise ValueError(
                 f"工作流版本已变化：期望 {expected_version}，实际 {current_version}"
@@ -1712,7 +1714,7 @@ def register_workflow_advanced_tools(mcp: MCPServer):
             )
             verified = verify_deadline.request(
                 client_get,
-                f"/projects/{verify_pcode}/process-definition/{workflow_code}",
+                f"/projects/{verify_pcode}/workflow-definition/{workflow_code}",
             )
             require_ok(verified, "回读节点修改内容")
             verified_tasks = (verified.get("data", {}) or {}).get(

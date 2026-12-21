@@ -58,7 +58,7 @@ _INSTRUCTIONS = """DolphinScheduler MCP v2.0.20 — 59 个工作流运维工具
   • 查某工作流最近跑了几次：ds_list_process_instances(workflow_code=...)
   • 查工作流当前调度：ds_list_schedules(workflow_code=..., simplify=True)
   • 只改 cron：ds_update_schedule_cron
-  • 列资源（同时查 FILE + UDF）：ds_list_resources（默认 ALL 类型）
+  • 列资源：ds_list_resources；资源用路径定位，如 "scripts/etl.py"（DS 3.3+ 没有数字 ID）
   • 上线工作流（自动恢复调度）：ds_release_workflow(online=True)
   • 验证节点改动：ds_get_task_detail(task_name="...")
   • 跟踪运行进度：先 ds_list_process_instances(workflow_code=...) 拿实例 id，再 ds_list_task_instances(process_instance_id=...) 看各节点状态

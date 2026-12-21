@@ -62,33 +62,33 @@ class InstanceDiagnosticsTests(unittest.TestCase):
 
     def test_latest_failure_sorts_by_end_time_and_filters_sql(self):
         def get(path, timeout=None):
-            if path.startswith("/projects/1/process-instances?"):
+            if path.startswith("/projects/1/workflow-instances?"):
                 return {
                     "code": 0,
                     "data": {
                         "totalList": [
                             {
                                 "id": 10,
-                                "processDefinitionCode": 100,
+                                "workflowDefinitionCode": 100,
                                 "state": "FAILURE",
                                 "endTime": "2026-09-01 08:00:00",
                             },
                             {
                                 "id": 20,
-                                "processDefinitionCode": 100,
+                                "workflowDefinitionCode": 100,
                                 "state": "FAILURE",
                                 "endTime": "2026-11-25 08:00:00",
                             },
                             {
                                 "id": 15,
-                                "processDefinitionCode": 100,
+                                "workflowDefinitionCode": 100,
                                 "state": "FAILURE",
                                 "endTime": "2026-10-01 08:00:00",
                             },
                         ]
                     },
                 }
-            if path == "/projects/1/process-instances/20/tasks":
+            if path == "/projects/1/workflow-instances/20/tasks":
                 return {
                     "code": 0,
                     "data": {

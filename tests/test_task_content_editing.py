@@ -32,12 +32,12 @@ def workflow(version=3, sql=OLD_SQL, release="ONLINE"):
     return {
         "code": 0,
         "data": {
-            "processDefinition": {
+            "workflowDefinition": {
                 "name": "edit-sandbox",
                 "description": "",
                 "version": version,
                 "releaseState": release,
-                "globalParamStr": "[]",
+                "globalParams": "[]",
                 "locations": "[]",
                 "tenantCode": "default",
                 "executionType": "PARALLEL",
@@ -53,7 +53,7 @@ def workflow(version=3, sql=OLD_SQL, release="ONLINE"):
                     "failRetryInterval": 4,
                 }
             ],
-            "processTaskRelationList": [],
+            "workflowTaskRelationList": [],
         },
     }
 
@@ -83,13 +83,13 @@ class FakeDS:
                     "totalList": [
                         {
                             "id": 8,
-                            "processDefinitionCode": WORKFLOW_CODE,
+                            "workflowDefinitionCode": WORKFLOW_CODE,
                             "releaseState": self.schedule_state,
                         }
                     ]
                 },
             }
-        if path == f"/projects/1/process-definition/{WORKFLOW_CODE}":
+        if path == f"/projects/1/workflow-definition/{WORKFLOW_CODE}":
             if self.put_count:
                 self.read_count_after_put += 1
                 if self.timeout_on_verify and self.read_count_after_put == 1:
@@ -103,13 +103,13 @@ class FakeDS:
         assert timeout is None or timeout > 0
         if self.timeout_on_put:
             raise TimeoutError("write timed out")
-        assert path == f"/projects/1/process-definition/{WORKFLOW_CODE}"
+        assert path == f"/projects/1/workflow-definition/{WORKFLOW_CODE}"
         payload = data
         self.put_count += 1
         tasks = json.loads(payload["taskDefinitionJson"])
         self.state["data"]["taskDefinitionList"] = tasks
-        self.state["data"]["processDefinition"]["version"] += 1
-        self.state["data"]["processDefinition"]["releaseState"] = "OFFLINE"
+        self.state["data"]["workflowDefinition"]["version"] += 1
+        self.state["data"]["workflowDefinition"]["releaseState"] = "OFFLINE"
         return {"code": 0}
 
     def post(self, path, data=None, json_body=None, timeout=None):
@@ -118,10 +118,10 @@ class FakeDS:
         if path.endswith("/release") and data.get("releaseState") == "ONLINE":
             if self.timeout_on_online:
                 raise TimeoutError("online timed out")
-            self.state["data"]["processDefinition"]["releaseState"] = "ONLINE"
+            self.state["data"]["workflowDefinition"]["releaseState"] = "ONLINE"
             return {"code": 0}
         if path.endswith("/release") and data.get("releaseState") == "OFFLINE":
-            self.state["data"]["processDefinition"]["releaseState"] = "OFFLINE"
+            self.state["data"]["workflowDefinition"]["releaseState"] = "OFFLINE"
             self.schedule_state = "OFFLINE"
             return {"code": 0}
         if path == "/projects/1/schedules/8/online":
@@ -258,7 +258,7 @@ class TaskContentEditingTests(unittest.TestCase):
         self.assertEqual(result["phase"], "write")
         self.assertFalse(result["retry_safe"])
         self.assertEqual(self.fake.put_count, 0)
-        self.assertEqual(self.fake.state["data"]["processDefinition"]["version"], 3)
+        self.assertEqual(self.fake.state["data"]["workflowDefinition"]["version"], 3)
 
     def test_verify_timeout_after_write_is_partial(self):
         self.fake.timeout_on_verify = True

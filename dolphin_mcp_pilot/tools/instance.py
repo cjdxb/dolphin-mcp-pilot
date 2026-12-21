@@ -22,7 +22,8 @@ from datetime import datetime
 from mcp.server.mcpserver import MCPServer
 
 from ..client import ds_get, ds_post, ds_delete
-from ..utils import require_ok, resolve_project_code
+from ..config import get_tenant_code
+from ..utils import require_ok, resolve_project_code, resolve_task_codes
 
 
 _ERROR_PATTERN = re.compile(
@@ -93,18 +94,18 @@ def register_instance_tools(mcp: MCPServer):
             page_size: Number of items to return
         """
         pcode = resolve_project_code(project_name)
-        path = f"/projects/{pcode}/process-instances?pageNo=1&pageSize={page_size}"
+        path = f"/projects/{pcode}/workflow-instances?pageNo=1&pageSize={page_size}"
         if workflow_code:
-            path += f"&processDefineCode={workflow_code}"
+            path += f"&workflowDefinitionCode={workflow_code}"
         if state:
             path += f"&stateType={state}"
         result = ds_get(path)
         require_ok(result, "list process instances")
         items = result.get("data", {}).get("totalList", []) or []
-        # Fallback filter (some DS versions ignore processDefineCode param)
+        # Fallback filter (some DS versions ignore workflowDefinitionCode param)
         if workflow_code:
             items = [
-                i for i in items if i.get("processDefinitionCode") == workflow_code
+                i for i in items if i.get("workflowDefinitionCode") == workflow_code
             ]
 
         out = []
@@ -114,7 +115,7 @@ def register_instance_tools(mcp: MCPServer):
             entry = {
                 "id": iid,
                 "name": i.get("name"),
-                "processDefinitionCode": i.get("processDefinitionCode"),
+                "workflowDefinitionCode": i.get("workflowDefinitionCode"),
                 "state": st,
                 "startTime": i.get("startTime"),
                 "endTime": i.get("endTime"),
@@ -142,7 +143,7 @@ def register_instance_tools(mcp: MCPServer):
         pcode = resolve_project_code(project_name)
         result = ds_post(
             f"/projects/{pcode}/executors/execute",
-            data={"processInstanceId": process_instance_id, "executeType": "STOP"},
+            data={"workflowInstanceId": process_instance_id, "executeType": "STOP"},
         )
         require_ok(result, "execute instance operation STOP")
         return {
@@ -171,7 +172,7 @@ def register_instance_tools(mcp: MCPServer):
         pcode = resolve_project_code(project_name)
         result = ds_post(
             f"/projects/{pcode}/executors/execute",
-            data={"processInstanceId": process_instance_id, "executeType": "PAUSE"},
+            data={"workflowInstanceId": process_instance_id, "executeType": "PAUSE"},
         )
         require_ok(result, "execute instance operation PAUSE")
         return {
@@ -200,7 +201,7 @@ def register_instance_tools(mcp: MCPServer):
         result = ds_post(
             f"/projects/{pcode}/executors/execute",
             data={
-                "processInstanceId": process_instance_id,
+                "workflowInstanceId": process_instance_id,
                 "executeType": "RECOVER_SUSPENDED_PROCESS",
             },
         )
@@ -218,7 +219,7 @@ def register_instance_tools(mcp: MCPServer):
         result = ds_post(
             f"/projects/{pcode}/executors/execute",
             data={
-                "processInstanceId": process_instance_id,
+                "workflowInstanceId": process_instance_id,
                 "executeType": "REPEAT_RUNNING",
             },
         )
@@ -236,7 +237,7 @@ def register_instance_tools(mcp: MCPServer):
         result = ds_post(
             f"/projects/{pcode}/executors/execute",
             data={
-                "processInstanceId": process_instance_id,
+                "workflowInstanceId": process_instance_id,
                 "executeType": "START_FAILURE_TASK_PROCESS",
             },
         )
@@ -262,7 +263,9 @@ def register_instance_tools(mcp: MCPServer):
             {"process_instance_id": int, "status": "deleted"}
         """
         pcode = resolve_project_code(project_name)
-        result = ds_delete(f"/projects/{pcode}/process-instances/{process_instance_id}")
+        result = ds_delete(
+            f"/projects/{pcode}/workflow-instances/{process_instance_id}"
+        )
         require_ok(result, "delete process instance")
         return {"process_instance_id": process_instance_id, "status": "deleted"}
 
@@ -291,14 +294,7 @@ def register_instance_tools(mcp: MCPServer):
         - 推荐优先用 partition_date 参数，语义直接，工具会自动 +1 天
         - 验证方法：跑完后看任务日志里 raw script 的 SCHEDULE_DATE 实际替换值
 
-        自动处理 50014 错误（form 和 JSON 两种 scheduleTime 格式降级）。
-
-        v2.0.11-hotfix3 改进：
-        - 修复补数据 50014 错误：添加缺失的 startParams 字段 + 修正 complementScheduleDateList 为逗号分隔字符串
-        - run_mode 默认改为 RUN_MODE_SERIAL（串行补数，按时间顺序一个一个跑，更安全）
-        - 降级格式 (JSON) 修复为完整日期列表，不再只传 start_date 一天
-        v2.0.11-hotfix6 改进：
-        - 修复串行模式乱序：两种格式都完整展开日期列表再传给 DS，不再依赖 DS 内部扩展（可能乱序）
+        工作流必须已上线。运行租户取环境变量 DS_TENANT_CODE（默认 default）。
 
         Args:
             project_name: 项目名称
@@ -318,7 +314,7 @@ def register_instance_tools(mcp: MCPServer):
             run_mode: 补数运行模式
                 - "RUN_MODE_SERIAL"：串行补数（默认，按时间顺序一个一个跑，更安全）
                 - "RUN_MODE_PARALLEL"：并行补数（效率高，但可能产生资源冲突）
-            parallelism: 请求的补数流程实例并行度（仅 PARALLEL，非 DAG 内任务并发）
+            parallelism: 请求的补数流程实例并行度（仅 PARALLEL，非 DAG 内任务并发；0=所有日期同时跑）
             dry_run: True 时只返回计划日期和首选 payload，不提交执行（默认 False）
                          返回 planned_* 与 requested_parallelism；actual_parallelism 不会被伪造
 
@@ -408,33 +404,19 @@ def register_instance_tools(mcp: MCPServer):
             date_list_str.append(cur.strftime("%Y-%m-%d") + " 00:00:00")
             planned_biz_dates.append((cur - timedelta(days=1)).strftime("%Y%m%d"))
             cur += timedelta(days=1)
-        schedule_time_str = ",".join(date_list_str)
 
         # 处理起始节点：task name -> task code
         start_node_list = ""
         resolved_tasks: list = []
         if start_task_names:
-            # 读取当前工作流定义，找到 task name 对应的 code
-            wf = ds_get(f"/projects/{pcode}/process-definition/{workflow_code}")
-            require_ok(wf, "获取工作流定义")
-            task_defs = wf.get("data", {}).get("taskDefinitionList", []) or []
-            name_to_code = {
-                t.get("name"): t.get("code") for t in task_defs if t.get("name")
-            }
+            resolved_tasks = resolve_task_codes(pcode, workflow_code, start_task_names)
+            start_node_list = ",".join(str(t["code"]) for t in resolved_tasks)
 
-            codes = []
-            for name in start_task_names:
-                code = name_to_code.get(name)
-                if code is None:
-                    raise ValueError(
-                        f"任务 '{name}' 在工作流中不存在。可用任务: {list(name_to_code.keys())}"
-                    )
-                codes.append(str(code))
-                resolved_tasks.append({"name": name, "code": code})
-            start_node_list = ",".join(codes)
-
-        base_payload = {
-            "processDefinitionCode": workflow_code,
+        # DS 3.4.x 只接受 JSON 格式的 scheduleTime。这里用离散日期列表而不是起止区间：
+        # 区间会按工作流的定时 cron 展开，实际日期可能与 planned_* 不一致；
+        # 串行模式下 DS 会对列表按时间正序排序，顺序有保证。
+        payload = {
+            "workflowDefinitionCode": workflow_code,
             "failureStrategy": "CONTINUE",
             "warningType": "NONE",
             "warningGroupId": 0,
@@ -442,59 +424,21 @@ def register_instance_tools(mcp: MCPServer):
             "taskDependType": task_depend_type,
             "complementDependentMode": "OFF_MODE",
             "runMode": run_mode,
-            "processInstancePriority": "MEDIUM",
+            "workflowInstancePriority": "MEDIUM",
             "workerGroup": worker_group,
+            "tenantCode": get_tenant_code(),
             "environmentCode": -1,
-            "startParams": "",
+            "startParams": "{}",
             "dryRun": 0,
+            "scheduleTime": json.dumps(
+                {"complementScheduleDateList": ",".join(date_list_str)}
+            ),
+            # 必传：DS 3.4.x 缺少该字段会空指针，并行时传 0 会除零
+            "expectedParallelismNumber": parallelism or instance_count,
         }
-        # 并行度（仅 RUN_MODE_PARALLEL 时生效，0 表示 DS 自动决定）
-        if run_mode == "RUN_MODE_PARALLEL" and parallelism > 0:
-            base_payload["expectedParallelismNumber"] = parallelism
         # 如果指定了起始节点，加到 payload
         if start_node_list:
-            base_payload["startNodeList"] = start_node_list
-
-        # ⚠️ 串行补数顺序修复（v2.0.18）：
-        # DS 在 RUN_MODE_SERIAL 下，用离散日期列表（complementScheduleDateList/逗号分隔）
-        # 时不保证按列表顺序执行，表现为"随机补数"。
-        # DS 官方保证顺序的方式是用连续区间字段 complementStartDate + complementEndDate，
-        # DS 内部会严格按天正序逐个生成实例。
-        # 因此：串行模式优先用区间格式（顺序有保证）；并行模式或区间格式失败时再降级到列表格式。
-        start_dt_str = sd.strftime("%Y-%m-%d") + " 00:00:00"
-        end_dt_str = ed.strftime("%Y-%m-%d") + " 00:00:00"
-
-        # 格式 A：连续区间格式（串行顺序有保证，DS 内部按天正序展开）
-        range_payload = dict(
-            base_payload,
-            scheduleTime=json.dumps(
-                {
-                    "complementStartDate": start_dt_str,
-                    "complementEndDate": end_dt_str,
-                }
-            ),
-        )
-        # 格式 B：逗号分隔列表（旧格式，兼容更多 DS 版本）
-        payload_comma = dict(base_payload, scheduleTime=schedule_time_str)
-        # 格式 C：JSON 离散列表（最后降级）
-        schedule_time_json = json.dumps(
-            {"complementScheduleDateList": schedule_time_str}
-        )
-        payload_list = dict(base_payload, scheduleTime=schedule_time_json)
-
-        # 串行模式：区间格式优先（保证顺序）；并行模式：列表格式优先（可并发展开）
-        if run_mode == "RUN_MODE_SERIAL":
-            attempts = [
-                ("date_range", range_payload),
-                ("comma_separated", payload_comma),
-                ("json_list", payload_list),
-            ]
-        else:
-            attempts = [
-                ("comma_separated", payload_comma),
-                ("json_list", payload_list),
-                ("date_range", range_payload),
-            ]
+            payload["startNodeList"] = start_node_list
 
         planned = {
             "workflow_code": workflow_code,
@@ -517,36 +461,24 @@ def register_instance_tools(mcp: MCPServer):
             return dict(
                 planned,
                 status="preview",
-                format=attempts[0][0],
-                scheduleTime=attempts[0][1].get("scheduleTime"),
-                candidate_formats=[name for name, _ in attempts],
+                scheduleTime=payload["scheduleTime"],
                 hint="仅预检，未提交补数；planned 不代表实际生成或成功",
             )
 
-        last_result = None
-        for fmt_name, payload in attempts:
-            try:
-                result = ds_post(
-                    f"/projects/{pcode}/executors/start-process-instance",
-                    data=payload,
-                )
-                last_result = result
-                if result.get("code") == 0:
-                    return dict(
-                        planned,
-                        scheduleTime=payload.get("scheduleTime"),
-                        status="submitted",
-                        format=fmt_name,
-                        hint=(
-                            "补数已提交，planned 仅为计划日期和实例数，"
-                            "请按实际实例及日志核对 generated/missing 业务日期"
-                        ),
-                    )
-            except Exception:
-                continue
-
-        # 所有格式都失败，抛出最后一次的错误信息
-        require_ok(last_result or {}, "触发补数据")
+        result = ds_post(
+            f"/projects/{pcode}/executors/start-workflow-instance",
+            data=payload,
+        )
+        require_ok(result, "触发补数据")
+        return dict(
+            planned,
+            scheduleTime=payload["scheduleTime"],
+            status="submitted",
+            hint=(
+                "补数已提交，planned 仅为计划日期和实例数，"
+                "请按实际实例及日志核对 generated/missing 业务日期"
+            ),
+        )
 
     @mcp.tool()
     def ds_list_task_instances(
@@ -573,7 +505,7 @@ def register_instance_tools(mcp: MCPServer):
         """
         pcode = resolve_project_code(project_name)
         result = ds_get(
-            f"/projects/{pcode}/process-instances/{process_instance_id}/tasks"
+            f"/projects/{pcode}/workflow-instances/{process_instance_id}/tasks"
         )
         data = result.get("data", {}) or {}
         if isinstance(data, list):
@@ -704,6 +636,7 @@ def register_instance_tools(mcp: MCPServer):
 
         ⚠️ Warning: Use only when task is stuck/failed but you've verified data correctness.
         This does NOT rerun the task — it only changes the state flag.
+        The workflow instance must be finished and the task failed or killed.
         """
         pcode = resolve_project_code(project_name)
         result = ds_post(
@@ -717,20 +650,19 @@ def register_instance_tools(mcp: MCPServer):
 
     @mcp.tool()
     def ds_skip_task(project_name: str, task_instance_id: int) -> dict:
-        """Skip a task (mark as success without running).
+        """Not supported by DolphinScheduler 3.4.x: changes nothing, returns the alternative.
 
-        ⚠️ Warning: Use only for non-critical tasks (e.g., notifications).
-        Downstream tasks will proceed as if this task succeeded.
+        To get past a failed task, call ds_force_task_success once the instance
+        has finished, then ds_rerun_from_failure to run the remaining tasks.
         """
-        pcode = resolve_project_code(project_name)
-        result = ds_post(
-            f"/projects/{pcode}/executors/execute",
-            data={"taskInstanceId": task_instance_id, "executeType": "TASK_SKIP"},
-        )
-        require_ok(result, "skip task")
         return {
             "task_instance_id": task_instance_id,
-            "message": "Task skipped",
+            "status": "not_supported",
+            "hint": (
+                "DolphinScheduler 3.4.x has no skip-task API; nothing was changed. "
+                "After the instance has finished, use ds_force_task_success on the "
+                "failed task, then ds_rerun_from_failure to run the remaining tasks."
+            ),
         }
 
     @mcp.tool()
@@ -778,8 +710,8 @@ def register_instance_tools(mcp: MCPServer):
         # 1. 找最近一次失败实例
         try:
             result = ds_get(
-                f"/projects/{pcode}/process-instances?pageNo=1&pageSize=20"
-                f"&processDefineCode={workflow_code}&stateType=FAILURE"
+                f"/projects/{pcode}/workflow-instances?pageNo=1&pageSize=20"
+                f"&workflowDefinitionCode={workflow_code}&stateType=FAILURE"
             )
             require_ok(result, "查询失败实例")
             items = result.get("data", {}).get("totalList", []) or []
@@ -787,7 +719,7 @@ def register_instance_tools(mcp: MCPServer):
             items = [
                 i
                 for i in items
-                if i.get("processDefinitionCode") == workflow_code
+                if i.get("workflowDefinitionCode") == workflow_code
                 and (i.get("state") or "").upper() == "FAILURE"
             ]
         except Exception as e:
@@ -820,7 +752,7 @@ def register_instance_tools(mcp: MCPServer):
         # 2. 取该实例的所有任务
         try:
             tasks_result = ds_get(
-                f"/projects/{pcode}/process-instances/{instance_id}/tasks"
+                f"/projects/{pcode}/workflow-instances/{instance_id}/tasks"
             )
             tasks_data = tasks_result.get("data", {}) or {}
             if isinstance(tasks_data, list):

@@ -24,7 +24,7 @@ Env vars:
     DS_USER            Default username (stdio mode; fallback in http mode)
     DS_PASSWORD        Default password
     DS_TOKEN           API token (preferred over user/password)
-    DS_TENANT_CODE     Tenant code used when creating workflows (default: "default")
+    DS_TENANT_CODE     Tenant for runs, backfills and new schedules (default: "default")
     DS_MCP_TRANSPORT   "stdio" (default) or "http"
     MCP_HOST           HTTP host to bind (default: 0.0.0.0)
     MCP_PORT           HTTP port to bind (default: 8001)

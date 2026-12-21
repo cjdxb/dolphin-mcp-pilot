@@ -315,7 +315,7 @@ def register_help_tools(mcp: MCPServer):
                 "tools": [
                     {
                         "name": "ds_list_resources",
-                        "desc": "List resources (supports FILE/UDF/ALL)",
+                        "desc": "List resources (tree or one folder)",
                         "risk": "read-only",
                     },
                     {
@@ -365,7 +365,7 @@ def register_help_tools(mcp: MCPServer):
                     },
                 ],
                 "workflow": (
-                    "1. Query: ds_list_resources (default ALL) → ds_view_resource (view content)\n"
+                    "1. Query: ds_list_resources → ds_view_resource (view content)\n"
                     "2. Upload: ds_upload_file (binary) or ds_online_create_file (text)\n"
                     "3. Modify: ds_update_resource_content\n"
                     "4. Delete: ds_delete_resource (recursive=True for non-empty folders)"
@@ -470,7 +470,7 @@ def register_help_tools(mcp: MCPServer):
                     "- Change node coordinates: ds_modify_workflow_dag(operations=[{'action':'update_location','task_name':'t','x':500,'y':300}])\n"
                     "- Release workflow (auto-reactivate schedule): ds_release_workflow(workflow_code=xxx, online=True)\n"
                     "- Manual trigger (from specific task): ds_run_workflow(workflow_code=xxx, start_task_names=['check'])\n"
-                    "- View resources: ds_list_resources() → ds_view_resource(resource_id=xxx)\n\n"
+                    "- View resources: ds_list_resources() → ds_view_resource(full_name='scripts/etl.py')\n\n"
                     "[Workflow Standards (Mandatory)]\n"
                     "1. SQL node naming: Pure SQL write tasks must have task name matching target table name\n"
                     "   Example: task writing to ads_settle_keyword_newuser_detail_mt must be named 'ads_settle_keyword_newuser_detail_mt'\n"

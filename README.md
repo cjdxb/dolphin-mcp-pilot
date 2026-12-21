@@ -48,6 +48,7 @@ This project is designed for **real operations work**:
 | MCP server | DolphinScheduler backend | Evidence and scope |
 |---|---|---|
 | 0.4.0 development branch (unreleased) | 3.4.2 standalone | Default target of the [Docker E2E suite](tests/e2e/deploy/docker-compose.yml). Coverage applies to the exercised operations, not every tool. |
+| 0.4.0 development branch (unreleased) | 3.4.3 | Every tool request is checked against the 3.4.3 controller signatures in [unit tests](tests/test_ds_api_contract.py); workflow create/edit/run/rerun/backfill/delete and schedule operations were run against a live 3.4.3. Version rollback fails for non-admin users because of a DS 3.4.3 bug. Resource writes, clone, project changes, and pause/stop/failure recovery were not run live. |
 | 0.3.0 development snapshot `18aa99d` | 3.2.2 standalone | [Schedule-change case](cases/safe-weekday-schedule-change/README.md); DAG creation required an `isCache` workaround. This is not a full-suite certification. |
 
 Other 3.x releases are not certified by this table. Test the operations you need in staging. MCP client/protocol versions describe the agent-to-server connection, not the DolphinScheduler REST API. Tool discovery currently does not filter by backend version.

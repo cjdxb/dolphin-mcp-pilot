@@ -22,7 +22,7 @@ from mcp.server.mcpserver import MCPServer
 
 from ..client import ds_get, ds_post, ds_delete
 from ..config import get_tenant_code
-from ..utils import require_ok, resolve_project_code
+from ..utils import require_ok, resolve_project_code, resolve_task_codes
 
 
 def register_workflow_tools(mcp: MCPServer):
@@ -43,7 +43,7 @@ def register_workflow_tools(mcp: MCPServer):
         - Default: paginated API (auto-falls back to simple-list on failure)
         - search="xx": case-insensitive fuzzy match on name + description
         - name="xxx": exact name match (single-element list or empty list)
-        - use_simple=True: use /process-definition/simple-list (bypasses pagination SQL)
+        - use_simple=True: use /workflow-definition/simple-list (bypasses pagination SQL)
 
         Args:
             project_name: Project name
@@ -56,7 +56,7 @@ def register_workflow_tools(mcp: MCPServer):
         pcode = resolve_project_code(project_name)
 
         if use_simple:
-            simple_result = ds_get(f"/projects/{pcode}/process-definition/simple-list")
+            simple_result = ds_get(f"/projects/{pcode}/workflow-definition/simple-list")
             require_ok(simple_result, "list workflows (simple)")
             data = simple_result.get("data")
             if data is None:
@@ -69,12 +69,12 @@ def register_workflow_tools(mcp: MCPServer):
                 items = []
         else:
             result = ds_get(
-                f"/projects/{pcode}/process-definition?pageNo={page_no}&pageSize={page_size}"
+                f"/projects/{pcode}/workflow-definition?pageNo={page_no}&pageSize={page_size}"
             )
             # Auto-fallback to simple-list on pagination failure
             if result.get("code") != 0:
                 simple_result = ds_get(
-                    f"/projects/{pcode}/process-definition/simple-list"
+                    f"/projects/{pcode}/workflow-definition/simple-list"
                 )
                 require_ok(simple_result, "list workflows (simple fallback)")
                 items = simple_result.get("data", []) or []
@@ -124,11 +124,11 @@ def register_workflow_tools(mcp: MCPServer):
                      token usage. Suitable when you only need to understand DAG structure.
         """
         pcode = resolve_project_code(project_name)
-        result = ds_get(f"/projects/{pcode}/process-definition/{workflow_code}")
+        result = ds_get(f"/projects/{pcode}/workflow-definition/{workflow_code}")
         require_ok(result, "get workflow definition")
         data = result.get("data", {})
-        pd = data.get("processDefinition", {})
-        tasks = data.get("processTaskRelationList", [])
+        pd = data.get("workflowDefinition", {})
+        tasks = data.get("workflowTaskRelationList", [])
         task_defs = data.get("taskDefinitionList", [])
 
         # Parse locations (may be JSON string)
@@ -360,12 +360,11 @@ def register_workflow_tools(mcp: MCPServer):
             "locations": json.dumps(locations),
             "taskDefinitionJson": json.dumps(task_definitions),
             "taskRelationJson": json.dumps(relations),
-            "tenantCode": get_tenant_code(),
             "executionType": "PARALLEL",
             "timeout": 0,
         }
 
-        result = ds_post(f"/projects/{pcode}/process-definition", data=payload)
+        result = ds_post(f"/projects/{pcode}/workflow-definition", data=payload)
         require_ok(result, "create workflow")
         wf_data = result.get("data", {})
         wf_code = wf_data.get("code")
@@ -374,7 +373,7 @@ def register_workflow_tools(mcp: MCPServer):
         schedule_info: str | dict = "not created"
         if wf_code and auto_online:
             ds_post(
-                f"/projects/{pcode}/process-definition/{wf_code}/release",
+                f"/projects/{pcode}/workflow-definition/{wf_code}/release",
                 data={"releaseState": "ONLINE"},
             )
 
@@ -385,7 +384,7 @@ def register_workflow_tools(mcp: MCPServer):
                     schedule_end = "2030-12-31 23:59:59"
 
                 sched_payload = {
-                    "processDefinitionCode": wf_code,
+                    "workflowDefinitionCode": wf_code,
                     "schedule": json.dumps(
                         {
                             "startTime": schedule_start,
@@ -396,8 +395,9 @@ def register_workflow_tools(mcp: MCPServer):
                     ),
                     "failureStrategy": "END",
                     "warningType": "NONE",
-                    "processInstancePriority": "MEDIUM",
+                    "workflowInstancePriority": "MEDIUM",
                     "workerGroup": "default",
+                    "tenantCode": get_tenant_code(),
                 }
                 sched_result = ds_post(
                     f"/projects/{pcode}/schedules", data=sched_payload
@@ -461,7 +461,7 @@ def register_workflow_tools(mcp: MCPServer):
         pcode = resolve_project_code(project_name)
         state = "ONLINE" if online else "OFFLINE"
         result = ds_post(
-            f"/projects/{pcode}/process-definition/{workflow_code}/release",
+            f"/projects/{pcode}/workflow-definition/{workflow_code}/release",
             data={"releaseState": state},
         )
         require_ok(result, "update release state")
@@ -472,13 +472,13 @@ def register_workflow_tools(mcp: MCPServer):
             try:
                 sch_result = ds_get(
                     f"/projects/{pcode}/schedules?pageNo=1&pageSize=10"
-                    f"&processDefinitionCode={workflow_code}"
+                    f"&workflowDefinitionCode={workflow_code}"
                 )
                 if sch_result.get("code") == 0:
                     schedules = sch_result.get("data", {}).get("totalList", []) or []
                     target_schedule = None
                     for s in schedules:
-                        if s.get("processDefinitionCode") == workflow_code:
+                        if s.get("workflowDefinitionCode") == workflow_code:
                             target_schedule = s
                             break
 
@@ -533,27 +533,29 @@ def register_workflow_tools(mcp: MCPServer):
         """
         pcode = resolve_project_code(project_name)
         ds_post(
-            f"/projects/{pcode}/process-definition/{workflow_code}/release",
+            f"/projects/{pcode}/workflow-definition/{workflow_code}/release",
             data={"releaseState": "ONLINE"},
         )
         payload = {
-            "processDefinitionCode": workflow_code,
+            "workflowDefinitionCode": workflow_code,
             "failureStrategy": "END",
             "warningType": "NONE",
             "warningGroupId": 0,
-            "processInstancePriority": "MEDIUM",
+            "workflowInstancePriority": "MEDIUM",
             "workerGroup": "default",
+            "tenantCode": get_tenant_code(),
             "runMode": "RUN_MODE_SERIAL",
             "taskDependType": "TASK_POST",
             "scheduleTime": "",
-            "startParams": "",
+            "startParams": "{}",
             "dryRun": 0,
             "environmentCode": -1,
         }
         if start_task_names:
-            payload["startNodeList"] = ",".join(start_task_names)
+            tasks = resolve_task_codes(pcode, workflow_code, start_task_names)
+            payload["startNodeList"] = ",".join(str(t["code"]) for t in tasks)
         result = ds_post(
-            f"/projects/{pcode}/executors/start-process-instance",
+            f"/projects/{pcode}/executors/start-workflow-instance",
             data=payload,
         )
         require_ok(result, "trigger workflow")
@@ -596,12 +598,12 @@ def register_workflow_tools(mcp: MCPServer):
         if isinstance(workflow_code, int):
             try:
                 ds_post(
-                    f"/projects/{pcode}/process-definition/{workflow_code}/release",
+                    f"/projects/{pcode}/workflow-definition/{workflow_code}/release",
                     data={"releaseState": "OFFLINE"},
                 )
             except Exception:
                 pass
-            result = ds_delete(f"/projects/{pcode}/process-definition/{workflow_code}")
+            result = ds_delete(f"/projects/{pcode}/workflow-definition/{workflow_code}")
             require_ok(result, "delete workflow")
             return {"workflow_code": workflow_code, "status": "deleted"}
 
@@ -615,12 +617,12 @@ def register_workflow_tools(mcp: MCPServer):
             try:
                 try:
                     ds_post(
-                        f"/projects/{pcode}/process-definition/{code}/release",
+                        f"/projects/{pcode}/workflow-definition/{code}/release",
                         data={"releaseState": "OFFLINE"},
                     )
                 except Exception:
                     pass
-                del_result = ds_delete(f"/projects/{pcode}/process-definition/{code}")
+                del_result = ds_delete(f"/projects/{pcode}/workflow-definition/{code}")
                 if del_result.get("code") != 0:
                     item["status"] = "failed"
                     item["error"] = del_result.get("msg", "unknown")

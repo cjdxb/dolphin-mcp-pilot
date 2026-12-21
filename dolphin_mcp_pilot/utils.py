@@ -45,9 +45,30 @@ def resolve_project_code(project_name: str, timeout: float | None = None) -> int
     Raises:
         ValueError: 如果项目不存在
     """
-    result = ds_get("/projects/list", timeout=timeout)
+    # /projects/list 对普通用户只返回自己创建的项目，会漏掉被授权的项目
+    result = ds_get("/projects/created-and-authed", timeout=timeout)
     require_ok(result, "获取项目列表")
     for p in result.get("data", []):
         if p["name"] == project_name:
             return p["code"]
     raise ValueError(f"项目 '{project_name}' 不存在")
+
+
+def resolve_task_codes(pcode: int, workflow_code: int, task_names: list) -> list[dict]:
+    """将任务名解析为 [{"name", "code"}]，DS 的 startNodeList 只接受任务 code。
+
+    Raises:
+        ValueError: 如果任务不在工作流中
+    """
+    result = ds_get(f"/projects/{pcode}/workflow-definition/{workflow_code}")
+    require_ok(result, "获取工作流定义")
+    task_defs = result.get("data", {}).get("taskDefinitionList", []) or []
+    name_to_code = {t.get("name"): t.get("code") for t in task_defs if t.get("name")}
+    resolved = []
+    for name in task_names:
+        if name not in name_to_code:
+            raise ValueError(
+                f"任务 '{name}' 在工作流中不存在。可用任务: {list(name_to_code)}"
+            )
+        resolved.append({"name": name, "code": name_to_code[name]})
+    return resolved
