@@ -9,8 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- The tools now target the DolphinScheduler 3.4.x REST API (`workflow-definition`,
+  `workflow-instances`, `workflowDefinitionCode`, ...). Backends older than 3.3
+  still use the `process-*` names and are no longer supported.
+- Resource tools address files by path (`full_name`) instead of `resource_id`, and
+  the `resource_type` and `pid` parameters are gone: DS 3.3 removed numeric
+  resource ids and UDF resources. `resource_list` in tasks takes paths too.
+- `ds_skip_task` reports `not_supported`; DS 3.4.x has no such API.
+- `ds_complement_data` no longer returns `format` / `candidate_formats`; DS 3.4.x
+  accepts a single date format, so a failed submission is not retried.
+
+### Security
+
+- `ds_upload_file(local_path=...)` and `ds_download_resource(save_to=...)` are rejected
+  in HTTP mode. They let any DS user read and write files on the MCP server; send and
+  receive base64 content instead. stdio mode is unchanged.
+- A cached login session is only reused when the request carries the same password.
+  Previously any password was accepted for a user who had logged in within 30 minutes.
+
 ### Fixed
 
+- Workflow edits no longer wipe global parameters on DS 3.4.x.
+- `ds_update_schedule_cron` keeps the tenant, worker group, alert, time zone and
+  missed-fire settings of the schedule instead of resetting them.
+- Projects the user was granted access to, not only those they created, can be used by name.
+- `ds_run_workflow(start_task_names=...)` sends task codes, as DS requires.
+- `ds_rollback_workflow_version` uses the correct HTTP method. DS 3.4.3 itself still
+  rejects it for non-admin users when they lack access to any datasource in use.
+- `ds_delete_resource` refuses a non-empty folder unless `recursive=True`.
+- `DS_TENANT_CODE` is applied to runs, backfills and new schedules, where DS 3.3+
+  keeps the tenant.
 - Preserve intentionally paused schedules when editing task content. Before taking a workflow offline, record which schedules are active and restore only those schedules.
 
 ### Added

@@ -13,21 +13,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Resource file and folder management tools (DS 3.x API, resource_id based).
+"""Resource file and folder management tools (DS 3.3+ API, path based).
 
-All mutating operations use resource_id: rename, update-content, delete, download, view.
-Create operations use currentDir + pid.
-fullName -> id resolution uses /resources/list (recursive tree search),
-because /resources/query-by-name has a bug in some DS versions.
+DS 3.3 dropped numeric resource ids and the UDF type: every resource is addressed
+by its fullName, an absolute storage path such as
+"/dolphinscheduler/default/resources/scripts/etl.py". Tools also accept a path
+relative to the current tenant's resource root, e.g. "scripts/etl.py".
 """
 
 import base64
 import os
-import re
 import urllib.parse
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
+from .. import config
 from ..client import (
     ds_get,
     ds_post,
@@ -40,137 +41,61 @@ from ..client import (
 from ..utils import require_ok
 
 
-def _find_resource_in_tree(items: list, target_full_name: str) -> dict | None:
-    """Recursively find a resource by fullName in the resource tree.
-
-    DS fullName format:
-      - Root-level: 'public' or '/public'
-      - Nested: 'public/script.py' or '/public/script.py'
-    Comparison is done with leading slashes stripped.
-    """
-    target = target_full_name.strip("/")
-    for item in items or []:
-        fn = (item.get("fullName") or "").strip("/")
-        if fn == target:
-            return item
-        kids = item.get("children") or []
-        if kids:
-            found = _find_resource_in_tree(kids, target_full_name)
-            if found:
-                return found
-    return None
+def _reject_server_path_over_http(param: str, alternative: str) -> None:
+    """Keep remote callers away from the server's own file system."""
+    if config.DS_MCP_TRANSPORT == "http":
+        raise ToolError(f"{param} is only available in stdio mode; {alternative}")
 
 
-def _list_all_resources(resource_type: str = "FILE") -> list:
-    """Call /resources/list, supporting ALL (merged FILE + UDF)."""
-    if resource_type and resource_type.upper() == "ALL":
-        items = []
-        for t in ("FILE", "UDF"):
-            try:
-                r = ds_get(f"/resources/list?type={t}")
-                if r.get("code") == 0:
-                    for it in r.get("data") or []:
-                        it["_source_type"] = t
-                        items.append(it)
-            except Exception:
-                continue
-        return items
-    result = ds_get(f"/resources/list?type={resource_type}")
-    if result.get("code") != 0:
-        raise RuntimeError(f"Failed to list resources: {result.get('msg', result)}")
+def _full_path(name: str) -> str:
+    """Return the absolute storage path for a relative path or a fullName."""
+    result = ds_get("/resources/base-dir?type=FILE")
+    require_ok(result, "get resource base dir")
+    base = result["data"].rstrip("/")  # <storage root>/<tenant>/resources
+    root = base.rsplit("/", 2)[0] or base
+    path = (name or "").rstrip("/")
+    if path.startswith(f"{root}/"):
+        return path
+    relative = path.strip("/")
+    return f"{base}/{relative}" if relative else base
+
+
+def _list_tree() -> list:
+    """Return the resource tree of the current tenant."""
+    result = ds_get("/resources/list?type=FILE")
+    require_ok(result, "list resources")
     return result.get("data") or []
 
 
-def _get_resource_by_name(full_name: str, resource_type: str = "FILE") -> dict:
-    """Find a resource by full path (via /resources/list recursive search).
-
-    Uses /resources/list instead of /resources/query-by-name due to a bug
-    in some DS versions where query-by-name returns 'resource not exist'.
-
-    resource_type supports "FILE" / "UDF" / "ALL" (searches both types).
-    """
-    if resource_type and resource_type.upper() == "ALL":
-        for t in ("FILE", "UDF"):
-            try:
-                result = ds_get(f"/resources/list?type={t}")
-                if result.get("code") == 0:
-                    found = _find_resource_in_tree(result.get("data") or [], full_name)
-                    if found:
-                        found["_source_type"] = t
-                        return found
-            except Exception:
-                continue
-        raise ValueError(
-            f"Resource '{full_name}' not found (searched both FILE and UDF types)"
-        )
-
-    result = ds_get(f"/resources/list?type={resource_type}")
-    if result.get("code") != 0:
-        raise RuntimeError(f"Failed to list resources: {result.get('msg', result)}")
-    found = _find_resource_in_tree(result.get("data") or [], full_name)
-    if not found:
-        raise ValueError(
-            f"Resource '{full_name}' not found (resource_type={resource_type})"
-        )
-    return found
-
-
-def _resolve_resource_id(full_name: str, resource_type: str = "FILE") -> int:
-    """Resolve fullName to resource_id."""
-    res = _get_resource_by_name(full_name, resource_type)
-    return res.get("id")
-
-
-def _resolve_pid_from_current_dir(current_dir: str, resource_type: str = "FILE") -> int:
-    """Resolve parent directory path to pid. Returns -1 for root."""
-    cd = (current_dir or "").strip("/")
-    if not cd:
-        return -1
-    try:
-        parent = _get_resource_by_name(cd, resource_type)
-        return parent.get("id", -1)
-    except Exception:
-        return -1
+def _get_resource_by_name(name: str) -> dict:
+    """Find a resource in the current tenant's tree by path."""
+    target = _full_path(name)
+    pending = _list_tree()
+    while pending:
+        item = pending.pop()
+        if (item.get("fullName") or "").rstrip("/") == target:
+            return item
+        pending.extend(item.get("children") or [])
+    raise ValueError(f"Resource '{name}' not found (looked for {target})")
 
 
 def normalize_resource_list(resource_list: list) -> list:
-    """Normalize resource list to DS expected format: [{"id": int, "name": ""}].
+    """Normalize to the DS 3.3+ format: [{"resourceName": fullName}].
 
-    DS only uses id to locate resources; name field can be empty string.
-
-    Accepts three input formats:
-      - int: resource_id (used directly, name left empty)
-      - str: full path (e.g. "/scripts/x.py") — looks up id
-      - dict: {"id": int, ...} — extracts id, name left empty
-
-    Raises ValueError if a path/filename cannot be found (no silent skipping).
+    Accepts paths (relative or fullName) and dicts that already carry
+    resourceName. Raises ValueError if a path cannot be found.
     """
-    if not resource_list:
-        return []
-
     normalized = []
-    for item in resource_list:
-        if isinstance(item, int):
-            normalized.append({"id": item, "name": ""})
-
-        elif isinstance(item, str):
-            try:
-                r = _get_resource_by_name(item, resource_type="ALL")
-                normalized.append({"id": r["id"], "name": ""})
-            except Exception as e:
-                raise ValueError(
-                    f"Resource '{item}' not found. "
-                    f"Provide a full path (e.g. '/scripts/xxx.py') or resource_id (int). "
-                    f"Error: {e}"
-                )
-
-        elif isinstance(item, dict):
-            rid = item.get("id")
-            if rid:
-                normalized.append({"id": rid, "name": ""})
-            else:
-                raise ValueError(f"resourceList item missing 'id' field: {item}")
-
+    for item in resource_list or []:
+        if isinstance(item, str):
+            normalized.append({"resourceName": _get_resource_by_name(item)["fullName"]})
+        elif isinstance(item, dict) and item.get("resourceName"):
+            normalized.append({"resourceName": item["resourceName"]})
+        else:
+            raise ValueError(
+                f"Unsupported resource reference {item!r}: DS 3.3+ has no numeric "
+                "resource ids, use a path such as 'scripts/etl.py'"
+            )
     return normalized
 
 
@@ -182,78 +107,70 @@ def register_resource_tools(mcp: MCPServer):
     # ================================================================
 
     @mcp.tool()
-    def ds_list_resources(resource_type: str = "ALL", full_name: str = "") -> list:
-        """List resources (files and folders) at a given path.
+    def ds_list_resources(full_name: str = "") -> list:
+        """List resources (files and folders) of the current tenant as a tree.
 
         Args:
-            resource_type: Resource type — FILE / UDF / ALL (default, lists both)
-            full_name: Path prefix filter; empty = list everything from root
+            full_name: Folder to list (its children are returned) or a single file;
+                       relative path or fullName. Empty = everything from the root
         """
-        rt = (resource_type or "ALL").upper()
-        if rt == "ALL":
-            items = []
-            for t in ("FILE", "UDF"):
-                params = f"type={t}"
-                if full_name:
-                    params += f"&fullName={urllib.parse.quote(full_name)}"
-                result = ds_get(f"/resources/list?{params}")
-                if result.get("code") == 0:
-                    for it in result.get("data") or []:
-                        it["_source_type"] = t
-                        items.append(it)
-            return items
-
-        params = f"type={rt}"
-        if full_name:
-            params += f"&fullName={urllib.parse.quote(full_name)}"
-        result = ds_get(f"/resources/list?{params}")
-        require_ok(result, "list resources")
-        return result.get("data", []) or []
+        if not full_name.strip("/"):
+            return _list_tree()
+        node = _get_resource_by_name(full_name)
+        # "dirctory" is the actual spelling in the DS response
+        return (node.get("children") or []) if node.get("dirctory") else [node]
 
     @mcp.tool()
     def ds_view_resource(
-        resource_id: int, skip_line_num: int = 0, limit: int = 1000
+        full_name: str, skip_line_num: int = 0, limit: int = 1000
     ) -> dict:
         """View resource file content (paginated, text files only).
 
         Args:
-            resource_id: Resource ID (from ds_list_resources or ds_get_resource_by_name)
+            full_name: Relative path (e.g. "scripts/etl.py") or fullName
             skip_line_num: Number of lines to skip
             limit: Max lines to read
         """
-        result = ds_get(
-            f"/resources/{resource_id}/view?skipLineNum={skip_line_num}&limit={limit}"
+        query = urllib.parse.urlencode(
+            {
+                "fullName": _full_path(full_name),
+                "skipLineNum": skip_line_num,
+                "limit": limit,
+            }
         )
+        result = ds_get(f"/resources/view?{query}")
         require_ok(result, "view resource content")
         return result.get("data", {})
 
     @mcp.tool()
-    def ds_get_resource_by_name(full_name: str, resource_type: str = "FILE") -> dict:
-        """Find a resource (file or folder) by full path, returning id and metadata.
-
-        Implementation: uses /resources/list recursive search
-        (avoids /resources/query-by-name due to known DS bug).
+    def ds_get_resource_by_name(full_name: str) -> dict:
+        """Find a resource (file or folder) by path, returning its metadata.
 
         Args:
-            full_name: Full resource path, e.g. "public/test.py" or "scripts"
-            resource_type: Resource type, default FILE
+            full_name: Relative path, e.g. "public/test.py" or "scripts", or fullName
         """
-        return _get_resource_by_name(full_name, resource_type)
+        return _get_resource_by_name(full_name)
 
     @mcp.tool()
-    def ds_download_resource(resource_id: int, save_to: str = "") -> dict:
+    def ds_download_resource(full_name: str, save_to: str = "") -> dict:
         """Download a resource file (supports binary, e.g. jar, zip).
 
         Args:
-            resource_id: Resource ID
-            save_to: Optional local save path (accessible to MCP server process).
+            full_name: Relative path or fullName
+            save_to: Optional local save path, stdio mode only (rejected over HTTP).
                      If empty, returns base64-encoded content.
 
         Returns:
-            If save_to provided: {"resource_id", "saved_to", "size"}
-            Otherwise: {"resource_id", "size", "content_base64"}
+            If save_to provided: {"full_name", "saved_to", "size"}
+            Otherwise: {"full_name", "size", "content_base64"}
         """
-        content = ds_download_bytes(f"/resources/{resource_id}/download")
+        if save_to:
+            _reject_server_path_over_http(
+                "save_to", "omit it to get the content as base64"
+            )
+        path = _full_path(full_name)
+        query = urllib.parse.urlencode({"fullName": path})
+        content = ds_download_bytes(f"/resources/download?{query}")
         size = len(content)
 
         if save_to:
@@ -263,13 +180,13 @@ def register_resource_tools(mcp: MCPServer):
             with open(save_to, "wb") as f:
                 f.write(content)
             return {
-                "resource_id": resource_id,
+                "full_name": path,
                 "saved_to": os.path.abspath(save_to),
                 "size": size,
             }
 
         return {
-            "resource_id": resource_id,
+            "full_name": path,
             "size": size,
             "content_base64": base64.b64encode(content).decode("ascii"),
         }
@@ -279,43 +196,23 @@ def register_resource_tools(mcp: MCPServer):
     # ================================================================
 
     @mcp.tool()
-    def ds_create_folder(
-        name: str,
-        current_dir: str = "/",
-        resource_type: str = "FILE",
-    ) -> dict:
+    def ds_create_folder(name: str, current_dir: str = "/") -> dict:
         """Create a folder in the resource area.
 
         Args:
             name: Folder name (no path prefix, e.g. "scripts")
-            current_dir: Parent directory path, default root "/"
-            resource_type: FILE or UDF
+            current_dir: Parent directory (relative path or fullName), default root "/"
         """
-        if not current_dir.endswith("/"):
-            current_dir += "/"
-
-        pid = _resolve_pid_from_current_dir(current_dir, resource_type)
-
+        parent = _full_path(current_dir)
         result = ds_post(
             "/resources/directory",
-            data={
-                "type": resource_type,
-                "name": name,
-                "pid": pid,
-                "currentDir": current_dir,
-            },
+            data={"type": "FILE", "name": name, "currentDir": parent},
         )
         require_ok(result, "create resource folder")
-
-        data = result.get("data", {}) or {}
-        raw_full_name = data.get("fullName") or f"{current_dir}{name}"
-        clean_full_name = re.sub(r"/+", "/", raw_full_name).lstrip("/")
         return {
             "name": name,
-            "current_dir": current_dir,
-            "full_name": clean_full_name,
-            "id": data.get("id"),
-            "pid": pid,
+            "current_dir": parent,
+            "full_name": f"{parent}/{name}",
             "status": "created",
         }
 
@@ -325,8 +222,6 @@ def register_resource_tools(mcp: MCPServer):
         suffix: str,
         content: str,
         current_dir: str = "/",
-        description: str = "",
-        resource_type: str = "FILE",
     ) -> dict:
         """Create a text file inline (no upload required).
 
@@ -334,39 +229,24 @@ def register_resource_tools(mcp: MCPServer):
             file_name: Filename without extension (e.g. "my_script")
             suffix: File extension without dot (e.g. "py" / "sh" / "sql")
             content: Text content to write
-            current_dir: Parent directory path, default root "/"
-            description: File description
-            resource_type: FILE or UDF
+            current_dir: Parent directory (relative path or fullName), default root "/"
         """
-        if not current_dir.endswith("/"):
-            current_dir += "/"
-
-        pid = _resolve_pid_from_current_dir(current_dir, resource_type)
-
+        parent = _full_path(current_dir)
         result = ds_post(
             "/resources/online-create",
             data={
-                "type": resource_type,
+                "type": "FILE",
                 "fileName": file_name,
                 "suffix": suffix,
                 "content": content,
-                "currentDir": current_dir,
-                "pid": pid,
-                "description": description or "",
+                "currentDir": parent,
             },
         )
         require_ok(result, "create file online")
-
-        data = result.get("data", {}) or {}
-        raw_full_name = data.get("fullName") or f"{current_dir}{file_name}.{suffix}"
-        # Normalize double slashes
-        clean_full_name = re.sub(r"/+", "/", raw_full_name).lstrip("/")
         return {
             "file_name": f"{file_name}.{suffix}",
-            "current_dir": current_dir,
-            "full_name": clean_full_name,
-            "id": data.get("id"),
-            "pid": pid,
+            "current_dir": parent,
+            "full_name": f"{parent}/{file_name}.{suffix}",
             "status": "created",
         }
 
@@ -376,25 +256,24 @@ def register_resource_tools(mcp: MCPServer):
         file_name: str = "",
         file_content_base64: str = "",
         current_dir: str = "/",
-        resource_type: str = "FILE",
     ) -> dict:
         """Upload a file to the resource area (supports binary, e.g. jar / zip).
 
         Two ways to provide file content:
-            Method 1: local_path — path to a file accessible by the MCP server process
+            Method 1: local_path — path on the MCP server machine, stdio mode only
+                      (rejected over HTTP)
             Method 2: file_name + file_content_base64 — base64-encoded content
 
         Args:
             local_path: Local file path (Method 1)
             file_name: Filename with extension (Method 2)
             file_content_base64: Base64-encoded file content (Method 2)
-            current_dir: Parent directory path, default root "/"
-            resource_type: FILE or UDF
+            current_dir: Parent directory (relative path or fullName), default root "/"
         """
-        if not current_dir.endswith("/"):
-            current_dir += "/"
-
         if local_path:
+            _reject_server_path_over_http(
+                "local_path", "send file_name and file_content_base64"
+            )
             if not os.path.isfile(local_path):
                 raise ValueError(f"Local file not found: {local_path}")
             with open(local_path, "rb") as f:
@@ -408,165 +287,97 @@ def register_resource_tools(mcp: MCPServer):
                 "Must provide local_path or both file_name + file_content_base64"
             )
 
-        pid = _resolve_pid_from_current_dir(current_dir, resource_type)
-
-        ctype = guess_content_type(fname)
+        parent = _full_path(current_dir)
         result = ds_post_multipart(
             "/resources",
-            fields={
-                "type": resource_type,
-                "name": fname,
-                "pid": pid,
-                "currentDir": current_dir,
-            },
-            files={"file": (fname, content_bytes, ctype)},
+            fields={"type": "FILE", "name": fname, "currentDir": parent},
+            files={"file": (fname, content_bytes, guess_content_type(fname))},
         )
         require_ok(result, "upload file")
-
-        data = result.get("data", {}) or {}
-        raw_full_name = data.get("fullName") or f"{current_dir}{fname}"
-        clean_full_name = re.sub(r"/+", "/", raw_full_name).lstrip("/")
         return {
             "file_name": fname,
-            "current_dir": current_dir,
-            "full_name": clean_full_name,
-            "id": data.get("id"),
-            "pid": pid,
+            "current_dir": parent,
+            "full_name": f"{parent}/{fname}",
             "size": len(content_bytes),
             "status": "uploaded",
         }
 
     @mcp.tool()
-    def ds_update_resource_content(
-        resource_id: int,
-        content: str,
-        description: str = "",
-    ) -> dict:
+    def ds_update_resource_content(full_name: str, content: str) -> dict:
         """Update resource file content (text files only).
 
         ⚠️ Changes take effect immediately. Workflows referencing this script
         will use the new version on their next execution.
 
         Args:
-            resource_id: Resource ID
+            full_name: Relative path or fullName
             content: New file content
-            description: Update note (optional)
         """
+        path = _full_path(full_name)
         result = ds_put(
-            f"/resources/{resource_id}/update-content",
-            data={"content": content, "description": description or ""},
+            "/resources/update-content",
+            data={"fullName": path, "content": content},
         )
         require_ok(result, "update resource content")
-        return {
-            "resource_id": resource_id,
-            "status": "updated",
-        }
+        return {"full_name": path, "status": "updated"}
 
     @mcp.tool()
-    def ds_rename_resource(
-        resource_id: int,
-        new_name: str,
-        description: str = "",
-        resource_type: str = "FILE",
-    ) -> dict:
+    def ds_rename_resource(full_name: str, new_name: str) -> dict:
         """Rename a resource file or folder.
 
-        ⚠️ Warning: DS may implement rename as delete + recreate, which
-        changes the resource_id. If this resource is referenced by workflow tasks,
-        the reference will become invalid after renaming.
-        Check references with ds_list_workflows before proceeding.
+        ⚠️ Warning: tasks reference resources by path, so workflow tasks that use
+        this resource (or anything inside this folder) break until updated.
 
         Args:
-            resource_id: Resource ID
+            full_name: Relative path or fullName
             new_name: New name (filename or folder name only, no path prefix)
-            description: Description
-            resource_type: FILE or UDF
         """
-        result = ds_put(
-            f"/resources/{resource_id}",
-            data={
-                "name": new_name,
-                "description": description or "",
-                "type": resource_type,
-            },
-        )
+        path = _full_path(full_name)
+        result = ds_put("/resources", data={"fullName": path, "name": new_name})
         require_ok(result, "rename resource")
         return {
-            "resource_id": resource_id,
+            "full_name": path,
             "new_name": new_name,
             "status": "renamed",
             "warning": (
-                "DS rename may change resource_id (delete + recreate). "
-                "Check workflow task references if this resource is in use."
+                "The resource path changed. "
+                "Update workflow tasks that reference the old path."
             ),
         }
 
     @mcp.tool()
-    def ds_delete_resource(resource_id: int, recursive: bool = False) -> dict:
+    def ds_delete_resource(full_name: str, recursive: bool = False) -> dict:
         """Delete a resource (file or folder).
 
         ⚠️ Warning: Deletion is irreversible. Resources referenced by workflow
         tasks will cause those tasks to fail on next execution.
 
-        DS behavior: Deleting a non-empty folder returns error 20018.
-        Use recursive=True to delete children first, then the folder.
+        DS itself always deletes folders recursively, so this tool refuses a
+        non-empty folder unless recursive=True.
 
         Args:
-            resource_id: Resource ID
-            recursive: Delete children recursively (for folders, default False)
+            full_name: Relative path or fullName
+            recursive: Allow deleting a non-empty folder (default False)
 
         Returns:
-            {"resource_id", "status", "deleted_children"}
+            {"full_name", "status", "deleted_children"}
         """
-        deleted_children = []
+        node = _get_resource_by_name(full_name)
+        path = node["fullName"]
 
-        if recursive:
-            try:
+        children = []
+        pending = list(node.get("children") or [])
+        while pending:
+            child = pending.pop()
+            children.append(child.get("fullName"))
+            pending.extend(child.get("children") or [])
+        if children and not recursive:
+            raise ValueError(
+                f"Folder '{path}' is not empty ({len(children)} items); "
+                "pass recursive=True to delete it with its contents"
+            )
 
-                def _find_by_id(items, target_id):
-                    for item in items or []:
-                        if item.get("id") == target_id:
-                            return item
-                        found = _find_by_id(item.get("children") or [], target_id)
-                        if found:
-                            return found
-                    return None
-
-                node = None
-                for t in ("FILE", "UDF"):
-                    list_result = ds_get(f"/resources/list?type={t}")
-                    if list_result.get("code") == 0:
-                        node = _find_by_id(list_result.get("data") or [], resource_id)
-                        if node:
-                            break
-
-                if node:
-                    is_dir = bool(node.get("directory")) or bool(node.get("dirctory"))
-                    if is_dir:
-
-                        def _collect_children(n):
-                            ids = []
-                            for c in n.get("children") or []:
-                                ids.extend(_collect_children(c))
-                                ids.append(c.get("id"))
-                            return ids
-
-                        child_ids = _collect_children(node)
-                        for cid in child_ids:
-                            if cid:
-                                try:
-                                    ds_delete(f"/resources/{cid}")
-                                    deleted_children.append(cid)
-                                except Exception:
-                                    pass
-            except Exception:
-                pass
-
-        result = ds_delete(f"/resources/{resource_id}")
+        query = urllib.parse.urlencode({"fullName": path})
+        result = ds_delete(f"/resources?{query}")
         require_ok(result, "delete resource")
-
-        return {
-            "resource_id": resource_id,
-            "status": "deleted",
-            "deleted_children": deleted_children,
-        }
+        return {"full_name": path, "status": "deleted", "deleted_children": children}

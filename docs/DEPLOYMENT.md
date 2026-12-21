@@ -136,7 +136,7 @@ docker compose ps
 | `DS_TOKEN` | ⚠️ Recommended | - | API token (DolphinScheduler 3.x+) |
 | `DS_USER` | ⚠️ If no token | - | Username (fallback auth) |
 | `DS_PASSWORD` | ⚠️ If no token | - | Password (fallback auth) |
-| `DS_TENANT_CODE` | ❌ No | `default` | Tenant code for workflow creation |
+| `DS_TENANT_CODE` | ❌ No | `default` | Tenant for runs, backfills and new schedules |
 | `DS_MCP_TRANSPORT` | ❌ No | `http` | Transport mode: `stdio` or `http` |
 | `MCP_HOST` | ❌ No | `0.0.0.0` | HTTP server bind address |
 | `MCP_PORT` | ❌ No | `8001` | Host-side port (container always uses 8001) |

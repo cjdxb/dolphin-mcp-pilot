@@ -166,12 +166,12 @@ v2.0.19 新增 `next_action` 引导机制。当实例状态为 `RUNNING_EXECUTIO
 
 **原因**：
 - 资源路径不对（需要完整路径）
-- 资源 ID 引用错误
+- 资源路径引用错误
 - Worker 节点未挂载资源目录
 
 **解决**：
-1. 用 `ds_list_resources` 确认资源已上传，记录 `id`
-2. 任务配置中用 `resource_list: [资源id]` 引用（是整数，不是路径字符串）
+1. 用 `ds_list_resources` 确认资源已上传，记录 `fullName`
+2. 任务配置中用 `resource_list: ["scripts/my_script.py"]` 引用（相对资源根目录的路径或 `fullName`；DS 3.3 起没有数字 ID）
 3. SHELL 任务中，DS 会把资源下载到当前目录，脚本里直接用文件名：
    ```bash
    python3 my_script.py  # 不要写 ./my_script.py
@@ -186,9 +186,7 @@ Worker 缓存了资源文件。
 
 **解决**：
 - 使用 `ds_update_resource_content` 更新内容（会自动触发重新下载）
-- 或删除重建资源（但会导致 `resource_id` 变化，所有引用任务要更新）
-
-**推荐**：用 `ds_update_resource_content` 保持 ID 不变。
+- 或在同一路径删除重建资源（路径变了则所有引用任务都要更新）
 
 ---
 
@@ -232,7 +230,10 @@ ds_complement_data(
 1. `ds_list_workflow_versions` 查看历史版本
 2. `ds_rollback_workflow_version(version=上一个版本号)` 回滚
 
-**注意**：回滚会创建新版本（不会删除错误版本），历史版本永久保留可追溯。
+**注意**：回滚是切换到旧版本并使工作流下线，不会创建新版本，也不会删除错误版本；确认后需重新上线。
+
+**DolphinScheduler 3.4.3 已知缺陷**：回滚时会用全库任务做数据源权限检查，普通用户可能对任何工作流都收到
+`resource not exist or no permission`（在 DS 控制台切换版本走同一接口）。此时请用 `ds_update_task_param` 或 `ds_modify_workflow_dag` 手动改回。
 
 ---
 
@@ -384,6 +385,7 @@ for start in ["2024-01-01", "2024-01-21", "2024-02-11", ...]:
 
 | dolphin-mcp-pilot | DolphinScheduler | Python |
 |-------------------|------------------|--------|
+| v0.4.0（未发布）  | 3.4.x            | 3.10+  |
 | v0.2.0            | 2.x / 3.x        | 3.10+  |
 | v0.1.0            | 2.x              | 3.10+  |
 

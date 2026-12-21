@@ -26,7 +26,10 @@ works correctly (each request/coroutine has its own user).
 from __future__ import annotations
 
 import contextvars
+import hashlib
+import hmac
 import json
+import os
 import time
 import urllib.parse
 import urllib.request
@@ -46,8 +49,11 @@ _current_ds_token: contextvars.ContextVar[str] = contextvars.ContextVar(
     "_current_ds_token"
 )
 
-# ---- session cache: user -> (sessionId, timestamp) ----
-_session_cache: dict[str, tuple[str, float]] = {}
+# ---- session cache ----
+# user -> (sessionId, login time, password digest). The digest keeps a cached
+# session from being served to a request that carries a different password.
+_session_cache: dict[str, tuple[str, float, bytes]] = {}
+_DIGEST_KEY = os.urandom(32)
 SESSION_TIMEOUT = 1800  # 30 minutes
 
 
@@ -110,17 +116,19 @@ def get_credentials() -> tuple[str, str]:
 def login(timeout: float | None = None) -> str:
     """Login with user/password and return sessionId.
 
-    Cached for 30 minutes per user. ``timeout`` optionally bounds this login.
+    Cached for 30 minutes per user and password. ``timeout`` optionally bounds this login.
     Do NOT call this when token auth is used; use get_current_token() instead.
     """
     user, pwd = get_credentials()
-    cache_key = user
+    digest = hmac.new(_DIGEST_KEY, pwd.encode(), hashlib.sha256).digest()
 
     # cache hit
-    cached = _session_cache.get(cache_key)
+    cached = _session_cache.get(user)
     if cached:
-        sid, ts = cached
-        if time.time() - ts < SESSION_TIMEOUT:
+        sid, ts, cached_digest = cached
+        if time.time() - ts < SESSION_TIMEOUT and hmac.compare_digest(
+            digest, cached_digest
+        ):
             return sid
 
     # login
@@ -143,7 +151,7 @@ def login(timeout: float | None = None) -> str:
         )
 
     sid = result["data"]["sessionId"]
-    _session_cache[cache_key] = (sid, time.time())
+    _session_cache[user] = (sid, time.time(), digest)
     return sid
 
 

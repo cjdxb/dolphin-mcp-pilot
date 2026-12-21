@@ -26,7 +26,16 @@ import urllib.request
 import uuid
 
 from .config import get_ds_url
-from .auth import login
+from .auth import get_current_token, login
+
+
+def _auth_headers(timeout: float | None = None) -> dict[str, str]:
+    """构建认证请求头：优先使用 API Token，否则回退到用户名密码登录。"""
+    token = get_current_token()
+    if token:
+        return {"token": token}
+    sid = login(timeout=timeout)
+    return {"Cookie": f"sessionId={sid}"}
 
 
 def ds_api_request(
@@ -50,9 +59,8 @@ def ds_api_request(
     """
     started_at = time.monotonic()
     url = get_ds_url()
-    sid = login(timeout=timeout)
     full_url = f"{url}{path}"
-    headers = {"Cookie": f"sessionId={sid}"}
+    headers = _auth_headers(timeout=timeout)
 
     body = None
     if json_body is not None:
@@ -176,12 +184,11 @@ def _multipart_request(
     files: dict | None = None,
 ) -> dict:
     url = get_ds_url()
-    sid = login()
     full_url = f"{url}{path}"
 
     body, content_type = _encode_multipart(fields or {}, files or {})
     headers = {
-        "Cookie": f"sessionId={sid}",
+        **_auth_headers(),
         "Content-Type": content_type,
         "Content-Length": str(len(body)),
     }
@@ -203,9 +210,8 @@ def ds_download_bytes(path: str) -> bytes:
         原始响应字节
     """
     url = get_ds_url()
-    sid = login()
     full_url = f"{url}{path}"
-    headers = {"Cookie": f"sessionId={sid}"}
+    headers = _auth_headers()
 
     req = urllib.request.Request(full_url, headers=headers, method="GET")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

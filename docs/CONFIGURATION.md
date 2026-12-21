@@ -28,7 +28,7 @@ DS_PASSWORD=your_password
 ## Optional
 
 ```bash
-DS_TENANT_CODE=default          # Tenant code for workflow creation
+DS_TENANT_CODE=default          # Tenant for runs, backfills and new schedules
 DS_MCP_TRANSPORT=http           # "stdio" or "http"
 MCP_HOST=0.0.0.0                # HTTP bind host
 MCP_PORT=8001                   # HTTP bind port (host-side only in Docker Compose)
